@@ -15,47 +15,63 @@ def ingest_marketplace_record(record: dict) -> None:
         "onion_address": "abcd1234....onion",  # optional — confirmed infra leak
     }
     """
+    ingest_marketplace_records([record])
+
+
+def ingest_marketplace_records(records: list[dict]) -> None:
+    """Pushes many records in two batched round trips (all nodes, then all
+    links) instead of one per node/link — see
+    Neo4jClient.bulk_upsert_identifiers for why that matters."""
+    nodes: list[dict] = []
+    links: list[dict] = []
+
+    def node(identifier_type: str, value: str, platform: str) -> None:
+        nodes.append({"type": identifier_type, "value": value, "source_platform": platform})
+
+    def link(value_a, value_b, relationship, platform_a=None, platform_b=None) -> None:
+        links.append(
+            {
+                "value_a": value_a,
+                "value_b": value_b,
+                "relationship": relationship,
+                "weight": 1.0,
+                "platform_a": platform_a,
+                "platform_b": platform_b,
+            }
+        )
+
+    for record in records:
+        platform = record["platform"]
+        node("username", record["username"], platform)
+
+        # platform_a scopes the username-side match — see Neo4jClient.link_identifiers.
+        # Wallet/PGP-key sides don't need it: those nodes merge by value alone.
+        if record.get("pgp_key"):
+            node("pgp_key", record["pgp_key"], platform)
+            link(record["username"], record["pgp_key"], "USES_KEY", platform_a=platform)
+
+        if record.get("wallet"):
+            node("wallet", record["wallet"], platform)
+            link(record["username"], record["wallet"], "USES_WALLET", platform_a=platform)
+
+        for voucher in record.get("vouched_by", []):
+            node("username", voucher, platform)
+            link(
+                voucher, record["username"], "VOUCHES_FOR", platform_a=platform, platform_b=platform
+            )
+
+        # Infra-fingerprinting pillar (app.services.infra_scan) previously only
+        # ever reached Postgres (InfraFinding, actor_id FK) and a boolean flag in
+        # scoring — it had no representation in the relationship graph at all, so
+        # an actor tied to a confirmed leak looked identical in Neo4j to one with
+        # no infra evidence. This is what wires it in as a real graph edge.
+        if record.get("onion_address"):
+            node("onion_address", record["onion_address"], platform)
+            link(record["username"], record["onion_address"], "RELATED_TO", platform_a=platform)
+
     client = get_neo4j_client()
-
-    client.upsert_identifier("username", record["username"], record["platform"])
-
-    # platform_a scopes the username-side match — see Neo4jClient.link_identifiers.
-    # Wallet/PGP-key sides don't need it: those nodes merge by value alone.
-    if record.get("pgp_key"):
-        client.upsert_identifier("pgp_key", record["pgp_key"], record["platform"])
-        client.link_identifiers(
-            record["username"], record["pgp_key"], "USES_KEY", platform_a=record["platform"]
-        )
-
-    if record.get("wallet"):
-        client.upsert_identifier("wallet", record["wallet"], record["platform"])
-        client.link_identifiers(
-            record["username"], record["wallet"], "USES_WALLET", platform_a=record["platform"]
-        )
-
-    for voucher in record.get("vouched_by", []):
-        client.upsert_identifier("username", voucher, record["platform"])
-        client.link_identifiers(
-            voucher,
-            record["username"],
-            "VOUCHES_FOR",
-            platform_a=record["platform"],
-            platform_b=record["platform"],
-        )
-
-    # Infra-fingerprinting pillar (app.services.infra_scan) previously only
-    # ever reached Postgres (InfraFinding, actor_id FK) and a boolean flag in
-    # scoring — it had no representation in the relationship graph at all, so
-    # an actor tied to a confirmed leak looked identical in Neo4j to one with
-    # no infra evidence. This is what wires it in as a real graph edge.
-    if record.get("onion_address"):
-        client.upsert_identifier("onion_address", record["onion_address"], record["platform"])
-        client.link_identifiers(
-            record["username"],
-            record["onion_address"],
-            "RELATED_TO",
-            platform_a=record["platform"],
-        )
+    client.bulk_upsert_identifiers(nodes)
+    client.bulk_link_identifiers(links)
 
 
 def find_related_identifiers(value: str, depth: int = 2) -> list[dict]:

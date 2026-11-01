@@ -35,7 +35,7 @@ class _FakeNeo4jClient:
 
 
 def _mock_neo4j(monkeypatch) -> _FakeNeo4jClient:
-    monkeypatch.setattr(pipeline, "ingest_marketplace_record", lambda record: None)
+    monkeypatch.setattr(pipeline, "ingest_marketplace_records", lambda records: None)
     fake_client = _FakeNeo4jClient()
     monkeypatch.setattr(pipeline, "get_neo4j_client", lambda: fake_client)
     return fake_client
@@ -219,9 +219,23 @@ def test_advisory_lock_acquired_on_postgres(monkeypatch):
 
     pipeline.run_full_analysis(db)
 
-    assert db.execute.call_count == 1
+    assert db.execute.call_count == 2
     statement = db.execute.call_args_list[0].args[0]
     assert "pg_advisory_xact_lock" in statement.text
+
+
+def test_idle_transaction_timeout_raised_on_postgres(monkeypatch):
+    """Reproduced on Render + Neon: build_clusters ran for minutes with the
+    transaction idle, Neon's 5-minute idle_in_transaction_session_timeout
+    dropped the connection, and every scheduled collection failed at the
+    next statement. The override must be transaction-scoped (SET LOCAL)."""
+    monkeypatch.setattr(pipeline, "get_neo4j_client", lambda: MagicMock())
+    db = _mock_session("postgresql")
+
+    pipeline.run_full_analysis(db)
+
+    statement = db.execute.call_args_list[1].args[0].text
+    assert "SET LOCAL idle_in_transaction_session_timeout" in statement
 
 
 def test_threat_activity_is_classified_and_linked_to_actor(tmp_path, monkeypatch):

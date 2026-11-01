@@ -101,6 +101,52 @@ class Neo4jClient:
                 weight=weight,
             )
 
+    def bulk_upsert_identifiers(self, rows: list[dict], batch_size: int = 1000) -> None:
+        """Batched upsert_identifier: rows are {type, value, source_platform}
+        dicts, applied in list order (UNWIND preserves it, so the
+        last-writer-wins SET on wallet/PGP nodes matches calling
+        upsert_identifier once per row). One round trip per batch instead of
+        per row — run_full_analysis holds a Postgres transaction open while
+        rebuilding the graph, and hundreds of sequential calls to a remote
+        Aura instance left it idle long enough for Neon's
+        idle_in_transaction_session_timeout to kill the connection."""
+        username_query = """
+        UNWIND $rows AS row
+        MERGE (n:Identifier {
+            type: row.type, value: row.value, source_platform: row.source_platform
+        })
+        """
+        other_query = """
+        UNWIND $rows AS row
+        MERGE (n:Identifier {type: row.type, value: row.value})
+        SET n.source_platform = row.source_platform
+        """
+        # The two node kinds never share a MERGE key, so splitting them
+        # doesn't change the result; order within each list is preserved.
+        usernames = [r for r in rows if r["type"] == "username"]
+        others = [r for r in rows if r["type"] != "username"]
+        with self._driver.session() as session:
+            for query, subset in ((username_query, usernames), (other_query, others)):
+                for start in range(0, len(subset), batch_size):
+                    session.run(query, rows=subset[start : start + batch_size]).consume()
+
+    def bulk_link_identifiers(self, rows: list[dict], batch_size: int = 1000) -> None:
+        """Batched link_identifiers: rows are {value_a, value_b,
+        relationship, weight, platform_a, platform_b} dicts, with the same
+        platform scoping rule (a null platform matches by value alone)."""
+        query = """
+        UNWIND $rows AS row
+        MATCH (a:Identifier {value: row.value_a})
+        WHERE row.platform_a IS NULL OR a.source_platform = row.platform_a
+        MATCH (b:Identifier {value: row.value_b})
+        WHERE row.platform_b IS NULL OR b.source_platform = row.platform_b
+        MERGE (a)-[r:LINKED_TO {relationship: row.relationship}]->(b)
+        SET r.weight = row.weight
+        """
+        with self._driver.session() as session:
+            for start in range(0, len(rows), batch_size):
+                session.run(query, rows=rows[start : start + batch_size]).consume()
+
     def get_connected_component(self, value: str, depth: int = 2) -> list[dict]:
         query = f"""
         MATCH (start:Identifier {{value: $value}})

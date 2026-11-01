@@ -35,7 +35,7 @@ from app.services.correlation import (
 )
 from app.services.entity_linkage import derive_real_world_entities
 from app.services.graph.neo4j_client import get_neo4j_client
-from app.services.graph.relationship_mapper import ingest_marketplace_record
+from app.services.graph.relationship_mapper import ingest_marketplace_records
 from app.services.infra_scan.scanner import SEVERITY_BY_FINDING_TYPE
 from app.services.stylometry.features import extract_features
 from app.services.threat_categorization import classify_activity
@@ -84,6 +84,13 @@ def run_full_analysis(
         # function and doesn't need it (no real concurrent-connection risk
         # in a single-file test DB).
         db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _ANALYSIS_LOCK_KEY})
+        # build_clusters below is CPU-bound and runs with this transaction
+        # open but idle. On a fractional-CPU host it takes minutes, which
+        # exceeds Neon's default idle_in_transaction_session_timeout (5 min):
+        # the server dropped the connection and every scheduled run failed
+        # at the next statement. SET LOCAL scopes the override to this
+        # transaction only.
+        db.execute(text("SET LOCAL idle_in_transaction_session_timeout = '30min'"))
 
     raw_personas = db.query(RawPersona).all()
     personas = [_persona_dict(p) for p in raw_personas]
@@ -92,8 +99,8 @@ def run_full_analysis(
     # adds/updates, so without this a persona removed from RawPersona would
     # keep showing up in relationship graphs indefinitely.
     get_neo4j_client().clear_all()
-    for persona in personas:
-        ingest_marketplace_record(
+    ingest_marketplace_records(
+        [
             {
                 "username": persona["username"],
                 "platform": persona["platform"],
@@ -102,7 +109,9 @@ def run_full_analysis(
                 "vouched_by": persona.get("vouched_by", []),
                 "onion_address": persona.get("onion_address"),
             }
-        )
+            for persona in personas
+        ]
+    )
 
     # Infra-scan results aren't re-run live here (see app/services/infra_scan —
     # it targets a controlled mock host, not arbitrary onion addresses); a
